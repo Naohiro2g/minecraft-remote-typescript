@@ -38,7 +38,6 @@ const SETTLE_MS = 30;
 // このclientに無い機能に当たるcase。runnerは最後まで走らせ、当たったところで失敗する。
 // node:testのtodoとして報告し、合格には数えない。
 const NOT_YET = {
-  'F1-OP-06': 'FAST（idなしのworld.setBlock）と、connection.flushが保証する範囲を、このclientはまだ持たない',
   'F1-OP-11': 'entity handle、event cursor、catalogのcacheを、このclientはまだ持たない',
 };
 
@@ -125,6 +124,7 @@ async function startHarness(testCase) {
   const calls = new Map();
   const events = [];
   const adopted = new Set();
+  const adoptedByEpoch = [];
   const ttl = new Map();
   let current;
   let client;
@@ -178,6 +178,7 @@ async function startHarness(testCase) {
               const previous = current;
               current = lastOpened();
               adopted.add(current);
+              adoptedByEpoch.push(current);
               const names = { connection: current, previous_connection: previous };
               // ReconnectEventは、つなぎ直したことと、切れていた間のeventを失ったことを知らせる。
               events.push({ kind: 'reconnected', ...names }, { kind: 'events_lost', ...names });
@@ -188,15 +189,20 @@ async function startHarness(testCase) {
             client = remote;
             current = lastOpened();
             adopted.add(current);
+            adoptedByEpoch.push(current);
             return remote;
           }),
         );
         break;
       }
       case 'app_call': {
-        assert.equal(step.mode, 'DEBUG', `${where}: FASTはこのclientに無い`);
+        assert.ok(step.mode === 'DEBUG' || step.mode === 'FAST', `${where}: 未対応のmode ${step.mode}`);
         assert.ok(client, `${where}: 接続していない`);
-        startCall(step.call, invoke(client, step.method, step.params), { method: step.method, params: step.params });
+        startCall(step.call, invoke(client, step.method, step.params, step.mode), {
+          method: step.method,
+          params: step.params,
+          mode: step.mode,
+        });
         break;
       }
       case 'expect_connect': {
@@ -271,6 +277,14 @@ async function startHarness(testCase) {
     const row = { call: name };
     if (call.state === 'pending') return { ...row, outcome: 'pending', source: 'client' };
     if (call.state === 'fulfilled') {
+      if (call.request?.mode === 'FAST') {
+        return {
+          ...row,
+          outcome: 'queued',
+          source: 'client',
+          ...(call.connection && { connection: call.connection }),
+        };
+      }
       return call.request
         ? { ...row, outcome: 'success', source: 'server', connection: call.connection }
         : { ...row, outcome: 'success', source: 'client' };
@@ -309,6 +323,19 @@ async function startHarness(testCase) {
     return { connection: name, ...(refusedVersion && rpc === lastOpened() && { compatible: false }) };
   };
 
+  const observeFlush = (name) => {
+    const call = calls.get(name);
+    assert.ok(call, `呼び出していない ${name}`);
+    assert.equal(call.state, 'fulfilled', `flush ${name} が成功していない`);
+    const result = call.value;
+    return {
+      call: name,
+      connection: call.connection,
+      excluded_connections: result.excludedEpochs.map((epoch) => nameOf(adoptedByEpoch[epoch])),
+      reconnected_since_previous_flush: result.reconnectedSincePreviousFlush,
+    };
+  };
+
   const check = (expected, where) => {
     for (const [key, rows] of Object.entries(expected)) {
       const at = `${where}.${key}`;
@@ -322,6 +349,24 @@ async function startHarness(testCase) {
           for (const row of rows) {
             const observed = written(observeConnection(row.connection), row);
             assert.deepEqual(sortIds(observed), sortIds(row), at);
+          }
+          break;
+        case 'flushes':
+          for (const row of rows) {
+            const observed = observeFlush(row.call);
+            assert.equal(observed.call, row.call, at);
+            assert.equal(observed.connection, row.connection, at);
+            if ('reconnected_since_previous_flush' in row) {
+              assert.equal(observed.reconnected_since_previous_flush, row.reconnected_since_previous_flush, at);
+            }
+            if ('excluded_connections' in row) {
+              for (const excluded of row.excluded_connections) {
+                assert.ok(
+                  observed.excluded_connections.includes(excluded),
+                  `${at}: ${excluded}がexcluded_connections (${JSON.stringify(observed.excluded_connections)}) に無い`,
+                );
+              }
+            }
           }
           break;
         case 'negotiations':
@@ -382,12 +427,16 @@ function notSentCause(cause) {
   return `unclassified: ${cause}`;
 }
 
-function invoke(client, method, params) {
+function invoke(client, method, params, mode) {
   switch (method) {
     case 'world.setBlock':
-      return client.setBlock(params[0], params[1], params[2], params[3]);
+      return client.setBlock(params[0], params[1], params[2], params[3], { mode });
+    case 'world.setBlocks':
+      return client.setBlocks(params[0], params[1], params[2], params[3], params[4], params[5], params[6], { mode });
     case 'world.getBlock':
       return client.getBlock(params[0], params[1], params[2]);
+    case 'connection.flush':
+      return client.flush();
     default:
       return client.call(method, params);
   }

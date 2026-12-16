@@ -1,20 +1,45 @@
 export {
+  type BlockCatalogEntry,
+  type CatalogResult,
+  canonicalJson,
+  canonicalizeCatalogJson,
+  computeCatalogHash,
+  parseCatalogResult,
+  sha256Hex,
+} from './catalog.ts';
+export {
+  type ArtifactDigest,
+  CONSTANTS_FILE_NAME,
+  GENERATOR_VERSION,
+  MANIFEST_FILE_NAME,
+  type NormalizedDimensionWorldConstants,
+  PROJECTION_SCHEMA_VERSION,
+  type ProjectionManifest,
+  type RenderConstantsOptions,
+  computeProjectionKey,
+  normalizeDimensionConstants,
+  renderTypeScriptConstants,
+} from './constants-codegen.ts';
+export {
+  type BuildModeOptions,
   type CallOptions,
   type ConnectOptions,
+  type FlushResult,
   MinecraftRemote,
   type PairingChallenge,
   type PairingHandler,
   type ReconnectEvent,
   type ReconnectOptions,
+  type SetBlockOptions,
   connect,
-} from './client.js';
-export { type Clock } from './clock.js';
+} from './client.ts';
+export { type Clock } from './clock.ts';
 export {
   type CredentialKey,
   type CredentialStore,
   memoryCredentialStore,
   noCredentialStore,
-} from './credentials.js';
+} from './credentials.ts';
 export {
   CompletionUnknownError,
   ConnectionError,
@@ -24,17 +49,22 @@ export {
   ProtocolMismatchError,
   RemoteError,
   type RemoteErrorObject,
-} from './errors.js';
+} from './errors.ts';
 export {
   type BlockSpec,
   type BlockStateValue,
   type BlockValue,
   type BuildContext,
+  type BuildMode,
   type ClientIdentity,
   DEFAULT_PORT,
+  DEFAULT_TRACE_DELAY_MS,
+  type DimensionWorldConstants,
   type HelloResult,
   type JsonValue,
+  MAX_TRACE_DELAY_MS,
   PROTOCOL_VERSION,
   type Position,
+  helloCatalogHash,
   isCompatibleProtocol,
-} from './protocol.js';
+} from './protocol.ts';

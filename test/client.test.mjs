@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  CompletionUnknownError,
+  McRemoteError,
   PROTOCOL_VERSION,
   PairingExpiredError,
   ProtocolMismatchError,
   RemoteError,
+  computeCatalogHash,
   connect,
   isCompatibleProtocol,
   memoryCredentialStore,
@@ -234,5 +237,429 @@ test('setBlockの文字列はstateを指定しないblock IDとして送る', as
     assert.equal(remote.state, 'closed');
   } finally {
     await peer.close();
+  }
+});
+
+test('setBlocksとgetBlocksがwire contractどおりに往復する', async () => {
+  const blocks = [
+    { block_id: 'minecraft:stone', state: {} },
+    { block_id: 'minecraft:oak_log', state: { axis: 'y' } },
+  ];
+  const steps = [
+    { op: 'connect' },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: '24.0.0' } } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: HELLO_RESULT } },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'world.setBlocks',
+        params: [0, 1, 0, 1, 1, 0, { block_id: 'stone', state: {} }],
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: null } },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'world.setBlocks',
+        params: [0, 2, 0, 1, 2, 0, { block_id: 'minecraft:oak_log', state: { axis: 'y' } }],
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 3, result: null } },
+    {
+      op: 'client_send',
+      message: { jsonrpc: '2.0', id: 4, method: 'world.getBlocks', params: [0, 1, 0, 1, 1, 0] },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 4, result: blocks } },
+    { op: 'client_close' },
+  ];
+  const peer = await startPeer(steps, new FakeClock());
+  try {
+    const remote = await connect({ host: '127.0.0.1', port: peer.port });
+    await remote.setBlocks(0, 1, 0, 1, 1, 0, 'stone');
+    await remote.setBlocks(0, 2, 0, 1, 2, 0, { block_id: 'minecraft:oak_log', state: { axis: 'y' } });
+    assert.deepEqual(await remote.getBlocks(0, 1, 0, 1, 1, 0), blocks);
+    await remote.close();
+    await peer.done;
+    assert.deepEqual(peer.unexpected(), { lines: [], connections: 0 });
+  } finally {
+    await peer.close();
+  }
+});
+
+test('setBuildModeと呼び出し単位のmodeでFAST/TRACE/DEBUGとchat.postの境界を守る', async () => {
+  const clock = new FakeClock();
+  const steps = [
+    { op: 'connect' },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: '24.0.0' } } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: HELLO_RESULT } },
+    // FASTではid無しnotificationを送る。postToChatはFAST中でもid付きrequestを送る。
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        method: 'world.setBlock',
+        params: [1, 2, 3, { block_id: 'gold_block', state: {} }],
+      },
+    },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        method: 'world.setBlocks',
+        params: [0, 0, 0, 2, 0, 2, { block_id: 'stone', state: {} }],
+      },
+    },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'chat.post', params: ['hello'] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: null } },
+    // TRACEは既定250ms、setBlocksでも1回だけ待つ。
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'world.setBlocks',
+        params: [0, 1, 0, 1, 1, 0, { block_id: 'glass', state: {} }],
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 3, result: null } },
+    // traceDelayMs: 0 ではsleepしない。2000msは許容する。
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'world.setBlock',
+        params: [2, 2, 2, { block_id: 'dirt', state: {} }],
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 4, result: null } },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'world.setBlock',
+        params: [3, 3, 3, { block_id: 'oak_planks', state: {} }],
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 5, result: null } },
+    // serverがerrorを返した時はTRACEでも待たない。
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'world.setBlock',
+        params: [4, 4, 4, { block_id: 'nope', state: {} }],
+      },
+    },
+    {
+      op: 'peer_send',
+      message: { jsonrpc: '2.0', id: 6, error: { code: -32602, message: 'unknown', data: { reason: 'unknown_block' } } },
+    },
+    { op: 'client_close' },
+  ];
+  const peer = await startPeer(steps, clock);
+  try {
+    const remote = await connect({ host: '127.0.0.1', port: peer.port, clock });
+    assert.equal(remote.buildMode, 'DEBUG');
+    assert.equal(remote.traceDelayMs, 250);
+
+    remote.setBuildMode('FAST');
+    await remote.setBlock(1, 2, 3, 'gold_block');
+    await remote.setBlocks(0, 0, 0, 2, 0, 2, 'stone');
+    await remote.postToChat('hello');
+
+    remote.setBuildMode('TRACE');
+    await remote.setBlocks(0, 1, 0, 1, 1, 0, 'glass');
+    assert.deepEqual(clock.slept, [250]);
+
+    await remote.setBlock(2, 2, 2, 'dirt', { traceDelayMs: 0 });
+    assert.deepEqual(clock.slept, [250]);
+
+    remote.setBuildMode('TRACE', { traceDelayMs: 2000 });
+    await remote.setBlock(3, 3, 3, 'oak_planks');
+    assert.deepEqual(clock.slept, [250, 2000]);
+
+    await assert.rejects(remote.setBlock(4, 4, 4, 'nope'), (err) => err instanceof RemoteError && err.reason === 'unknown_block');
+    assert.deepEqual(clock.slept, [250, 2000]);
+
+    // 範囲外や不正なmodeはRangeErrorになり、旧設定を壊さない。
+    assert.throws(() => remote.setBuildMode('FAST', { traceDelayMs: -1 }), RangeError);
+    assert.throws(() => remote.setBuildMode('FAST', { traceDelayMs: 2001 }), RangeError);
+    assert.throws(() => remote.setBuildMode('FAST', { traceDelayMs: Number.NaN }), RangeError);
+    assert.throws(() => remote.setBuildMode('UNKNOWN'), RangeError);
+    assert.equal(remote.buildMode, 'TRACE');
+    assert.equal(remote.traceDelayMs, 2000);
+    await assert.rejects(remote.setBlock(0, 0, 0, 'stone', { traceDelayMs: 2001 }), RangeError);
+
+    await remote.close();
+    await peer.done;
+    assert.deepEqual(peer.unexpected(), { lines: [], connections: 0 });
+  } finally {
+    await peer.close();
+  }
+});
+
+test('flushは再接続前のepochを除外し、失敗したflushを挟んでも再接続事実を保つ', async () => {
+  const steps = [
+    // c1 (epoch 0)
+    { op: 'connect' },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: '24.0.0' } } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: HELLO_RESULT } },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'connection.flush', params: [] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: null } },
+    { op: 'peer_eof' },
+    // c2 (epoch 1): 最初のflushが応答前にEOFで落ちる
+    { op: 'connect' },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'hello',
+        params: { protocol: '24.0.0', build: { dimension: 'minecraft:overworld', origin: [200, 0, 200] } },
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: HELLO_RESULT } },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'connection.flush', params: [] } },
+    { op: 'peer_eof' },
+    // c3 (epoch 2): 次のflushはepoch 0と1の両方を除外し、同じc3での2回目flushは再接続なし
+    { op: 'connect' },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'hello',
+        params: { protocol: '24.0.0', build: { dimension: 'minecraft:overworld', origin: [200, 0, 200] } },
+      },
+    },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: HELLO_RESULT } },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'connection.flush', params: [] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: null } },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 3, method: 'connection.flush', params: [] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 3, result: null } },
+    { op: 'client_close' },
+  ];
+  const peer = await startPeer(steps, new FakeClock());
+  try {
+    const remote = await connect({ host: '127.0.0.1', port: peer.port });
+    assert.deepEqual(await remote.flush(), {
+      reconnectedSincePreviousFlush: false,
+      epoch: 0,
+      excludedEpochs: [],
+    });
+
+    await remote.closed;
+    await assert.rejects(remote.flush(), CompletionUnknownError);
+    assert.deepEqual(await remote.flush(), {
+      reconnectedSincePreviousFlush: true,
+      epoch: 2,
+      excludedEpochs: [0, 1],
+    });
+    assert.deepEqual(await remote.flush(), {
+      reconnectedSincePreviousFlush: false,
+      epoch: 2,
+      excludedEpochs: [],
+    });
+
+    await remote.close();
+    await peer.done;
+    assert.deepEqual(peer.unexpected(), { lines: [], connections: 0 });
+  } finally {
+    await peer.close();
+  }
+});
+
+test('setDimensionとsetOriginはserverの確定値でbuildを更新し、再接続時にも戻す', async () => {
+  const steps = [
+    { op: 'connect' },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: '24.0.0' } } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: HELLO_RESULT } },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'build.setDimension', params: ['the_nether'] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: { dimension: 'minecraft:the_nether', origin: [200, 0, 200] } } },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 3, method: 'build.setOrigin', params: [10, 64, -20] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 3, result: { dimension: 'minecraft:the_nether', origin: [10, 64, -20] } } },
+    // 失敗したsetterはbuildを更新しない。
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 4, method: 'build.setDimension', params: ['bad'] } },
+    {
+      op: 'peer_send',
+      message: { jsonrpc: '2.0', id: 4, error: { code: -32602, message: 'unknown', data: { reason: 'unknown_dimension' } } },
+    },
+    { op: 'peer_eof' },
+    { op: 'connect' },
+    {
+      op: 'client_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'hello',
+        params: { protocol: '24.0.0', build: { dimension: 'minecraft:the_nether', origin: [10, 64, -20] } },
+      },
+    },
+    {
+      op: 'peer_send',
+      message: {
+        jsonrpc: '2.0',
+        id: 1,
+        result: { ...HELLO_RESULT, dimension: 'minecraft:the_nether', origin: [10, 64, -20] },
+      },
+    },
+    { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'world.getBlock', params: [0, 0, 0] } },
+    { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: { block_id: 'minecraft:netherrack', state: {} } } },
+    { op: 'client_close' },
+  ];
+  const peer = await startPeer(steps, new FakeClock());
+  try {
+    const remote = await connect({ host: '127.0.0.1', port: peer.port });
+    assert.deepEqual(remote.build, { dimension: 'minecraft:overworld', origin: [200, 0, 200] });
+
+    assert.deepEqual(await remote.setDimension('the_nether'), {
+      dimension: 'minecraft:the_nether',
+      origin: [200, 0, 200],
+    });
+    assert.deepEqual(await remote.setOrigin(10, 64, -20), {
+      dimension: 'minecraft:the_nether',
+      origin: [10, 64, -20],
+    });
+    await assert.rejects(remote.setDimension('bad'), (err) => err instanceof RemoteError && err.reason === 'unknown_dimension');
+    assert.deepEqual(remote.build, { dimension: 'minecraft:the_nether', origin: [10, 64, -20] });
+
+    await remote.closed;
+    const block = await remote.getBlock(0, 0, 0);
+    assert.equal(block.block_id, 'minecraft:netherrack');
+
+    await remote.close();
+    await peer.done;
+    assert.deepEqual(peer.unexpected(), { lines: [], connections: 0 });
+  } finally {
+    await peer.close();
+  }
+});
+
+test('getCatalogはSHA-256とhelloのcatalogHashを検証し、不正なcatalogを拒む', async () => {
+  const catalogBody = {
+    block: {
+      'minecraft:stone': { states: {}, default_state: {} },
+      'minecraft:oak_slab': {
+        states: { waterlogged: [false, true], type: ['bottom', 'double', 'top'] },
+        default_state: { waterlogged: false, type: 'bottom' },
+      },
+    },
+    entity: { 'minecraft:cow': {} },
+    particle: { 'minecraft:flame': {} },
+  };
+  const validHash = await computeCatalogHash(catalogBody);
+
+  // 正常系（helloはsnake_caseのcatalog_hashでも一致を確認する）
+  {
+    const { catalogHash: _omitted, ...restHello } = HELLO_RESULT;
+    void _omitted;
+    const steps = [
+      { op: 'connect' },
+      { op: 'client_send', message: { jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: '24.0.0' } } },
+      { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: { ...restHello, catalog_hash: validHash } } },
+      { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'catalog.get', params: [] } },
+      { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: { catalogHash: validHash, ...catalogBody } } },
+      { op: 'client_close' },
+    ];
+    const peer = await startPeer(steps, new FakeClock());
+    try {
+      const remote = await connect({ host: '127.0.0.1', port: peer.port });
+      const catalog = await remote.getCatalog();
+      assert.equal(catalog.catalogHash, validHash);
+      assert.deepEqual(catalog.block['minecraft:oak_slab'].default_state, { waterlogged: false, type: 'bottom' });
+      await remote.close();
+      await peer.done;
+    } finally {
+      await peer.close();
+    }
+  }
+
+  // SHA-256不一致・hello不一致・2026-08-02-04違反はすべてMcRemoteErrorになる
+  const badVariants = [
+    {
+      name: 'helloのcatalogHashと違う',
+      helloHash: '0'.repeat(64),
+      payload: { catalogHash: validHash, ...catalogBody },
+    },
+    {
+      name: '本体とcatalogHashが一致しない',
+      helloHash: null,
+      payload: { catalogHash: 'f'.repeat(64), ...catalogBody },
+    },
+    {
+      name: 'default_stateのkey欠落',
+      helloHash: null,
+      payload: await (async () => {
+        const body = {
+          block: { 'minecraft:oak_log': { states: { axis: ['x', 'y', 'z'] }, default_state: {} } },
+          entity: {},
+          particle: {},
+        };
+        return { catalogHash: await computeCatalogHash(body), ...body };
+      })(),
+    },
+    {
+      name: 'allowedが空配列',
+      helloHash: null,
+      payload: await (async () => {
+        const body = {
+          block: { 'minecraft:oak_log': { states: { axis: [] }, default_state: { axis: 'y' } } },
+          entity: {},
+          particle: {},
+        };
+        return { catalogHash: await computeCatalogHash(body), ...body };
+      })(),
+    },
+    {
+      name: 'allowedに異種型を混在',
+      helloHash: null,
+      payload: await (async () => {
+        const body = {
+          block: { 'minecraft:test': { states: { power: [0, '1'] }, default_state: { power: 0 } } },
+          entity: {},
+          particle: {},
+        };
+        return { catalogHash: await computeCatalogHash(body), ...body };
+      })(),
+    },
+    {
+      name: 'default_stateがallowedに含まれない',
+      helloHash: null,
+      payload: await (async () => {
+        const body = {
+          block: { 'minecraft:oak_log': { states: { axis: ['x', 'z'] }, default_state: { axis: 'y' } } },
+          entity: {},
+          particle: {},
+        };
+        return { catalogHash: await computeCatalogHash(body), ...body };
+      })(),
+    },
+  ];
+
+  for (const variant of badVariants) {
+    const steps = [
+      { op: 'connect' },
+      { op: 'client_send', message: { jsonrpc: '2.0', id: 1, method: 'hello', params: { protocol: '24.0.0' } } },
+      { op: 'peer_send', message: { jsonrpc: '2.0', id: 1, result: { ...HELLO_RESULT, catalogHash: variant.helloHash } } },
+      { op: 'client_send', message: { jsonrpc: '2.0', id: 2, method: 'catalog.get', params: [] } },
+      { op: 'peer_send', message: { jsonrpc: '2.0', id: 2, result: variant.payload } },
+      { op: 'client_close' },
+    ];
+    const peer = await startPeer(steps, new FakeClock());
+    try {
+      const remote = await connect({ host: '127.0.0.1', port: peer.port });
+      await assert.rejects(remote.getCatalog(), McRemoteError, variant.name);
+      await remote.close();
+      await peer.done;
+    } finally {
+      await peer.close();
+    }
   }
 });

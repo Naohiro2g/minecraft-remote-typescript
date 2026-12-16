@@ -12,6 +12,8 @@ test('packageとlockfileの版は2400.0.0', () => {
 
 test('root module を ESM として読み込める', async () => {
   const root = await import('@mc-remote/client');
+  const node = await import('@mc-remote/client/node');
 
   assert.equal(root[Symbol.toStringTag], 'Module');
+  assert.equal(node[Symbol.toStringTag], 'Module');
 });
