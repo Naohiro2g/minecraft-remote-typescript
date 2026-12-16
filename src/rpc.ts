@@ -1,9 +1,9 @@
 // Node.jsのTCPの上のJSON-RPC 2.0（wire 2、3）。1接続ごとにidを1から採番し、応答をidで対応させる。
 import net from 'node:net';
 
-import { type Clock, systemClock } from './clock.js';
-import { CompletionUnknownError, ConnectionError, NotSentError, RemoteError, type RemoteErrorObject } from './errors.js';
-import { LineDecoder, encodeFrame } from './framing.js';
+import { type Clock, systemClock } from './clock.ts';
+import { CompletionUnknownError, ConnectionError, NotSentError, RemoteError, type RemoteErrorObject } from './errors.ts';
+import { LineDecoder, encodeFrame } from './framing.ts';
 
 /** 受け取って捨てた行の分類。 */
 export type DiscardReason = 'not_json' | 'not_response' | 'unknown_id';
@@ -121,6 +121,32 @@ export class RpcConnection {
       this.#pending.set(id, { method, responseTimeout, resolve, reject });
       this.#socket.write(encodeFrame({ jsonrpc: '2.0', id, method, params }));
       this.#arm();
+    });
+  }
+
+  /** id無しのnotificationを送る（応答もerrorも返らない）。閉じていたらNotSentError。 */
+  notify(method: string, params: unknown): Promise<void> {
+    if (this.#state === 'closed') {
+      return Promise.reject(new NotSentError(`connection is closed; ${method} was not sent`));
+    }
+    const ok = this.#socket.write(encodeFrame({ jsonrpc: '2.0', method, params }));
+    if (ok) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const onDrain = () => {
+        this.#socket.off('close', onClose);
+        resolve();
+      };
+      const onClose = () => {
+        this.#socket.off('drain', onDrain);
+        const why = this.#closeReason ?? 'connection closed';
+        reject(
+          new CompletionUnknownError(`${why} while flushing notification ${method}; it may or may not have been sent`, {
+            cause: this.#failure,
+          }),
+        );
+      };
+      this.#socket.once('drain', onDrain);
+      this.#socket.once('close', onClose);
     });
   }
 

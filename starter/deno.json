@@ -1,0 +1,7 @@
+{
+  "imports": {
+    "@mc-remote/client": "../src/index.ts",
+    "@mc-remote/client/node": "../src/node.ts",
+    "@starter/": "./src/"
+  }
+}

@@ -16,3 +16,7 @@ handoff-materials/
 node_modules/
 dist/
 *.tsbuildinfo
+
+# Generated server constants
+mc_constants.ts
+mc_constants.manifest.json

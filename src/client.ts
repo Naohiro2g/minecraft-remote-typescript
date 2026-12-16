@@ -1,8 +1,9 @@
 // 一般用途のClient API。接続、hello、world.setBlock／world.getBlock、close、切れた後のつなぎ直し。
 import { isDeepStrictEqual } from 'node:util';
 
-import { type Clock, systemClock } from './clock.js';
-import { type CredentialKey, type CredentialStore, noCredentialStore } from './credentials.js';
+import { type CatalogResult, parseCatalogResult } from './catalog.ts';
+import { type Clock, systemClock } from './clock.ts';
+import { type CredentialKey, type CredentialStore, noCredentialStore } from './credentials.ts';
 import {
   CompletionUnknownError,
   ConnectionError,
@@ -11,18 +12,23 @@ import {
   PairingExpiredError,
   ProtocolMismatchError,
   RemoteError,
-} from './errors.js';
+} from './errors.ts';
 import {
   type BlockSpec,
   type BlockValue,
   type BuildContext,
+  type BuildMode,
   type ClientIdentity,
   DEFAULT_PORT,
+  DEFAULT_TRACE_DELAY_MS,
   type HelloResult,
+  MAX_TRACE_DELAY_MS,
   PROTOCOL_VERSION,
+  type Position,
+  helloCatalogHash,
   isCompatibleProtocol,
-} from './protocol.js';
-import { RpcConnection, type RpcConnectionOptions } from './rpc.js';
+} from './protocol.ts';
+import { RpcConnection, type RpcConnectionOptions } from './rpc.ts';
 
 export interface ConnectOptions {
   host: string;
@@ -78,6 +84,27 @@ export interface ReconnectEvent {
 export interface CallOptions {
   /** この応答を待つ間だけ、`responseTimeout`を延ばす（ms）。短くはしない。 */
   responseTimeout?: number;
+}
+
+export interface BuildModeOptions {
+  /** TRACEの成功後に待つ長さ（ms、0〜2000）。省くと今の設定（既定は250）を保つ。 */
+  traceDelayMs?: number;
+}
+
+export interface SetBlockOptions extends CallOptions {
+  /** この呼び出しの実行mode。省くと今のbuildMode（既定はDEBUG）。 */
+  mode?: BuildMode;
+  /** TRACEの成功後に待つ長さ（ms、0〜2000）。省くと今のtraceDelayMs。 */
+  traceDelayMs?: number;
+}
+
+export interface FlushResult {
+  /** 前回の成功したflushの後（最初はconnectの後）につなぎ直したか（2026-11-11-01⑤B）。 */
+  readonly reconnectedSincePreviousFlush: boolean;
+  /** このflushが保証する接続のepoch（最初の接続が0、つなぎ直すたびに+1）。 */
+  readonly epoch: number;
+  /** 前回のflush以降に閉じて保証から外れた接続のepoch。 */
+  readonly excludedEpochs: readonly number[];
 }
 
 export type PairingHandler = (challenge: PairingChallenge) => void | Promise<void>;
@@ -247,6 +274,10 @@ export class MinecraftRemote {
   #hello: HelloResult;
   // 最後に成功を確かめたbuild context。つなぎ直したhelloの`build`で戻す（DECISIONS 2026-11-11-01⑤）。
   #build: BuildContext;
+  #buildMode: BuildMode = 'DEBUG';
+  #traceDelayMs = DEFAULT_TRACE_DELAY_MS;
+  #epoch = 0;
+  #lastFlushedEpoch = 0;
   #reconnecting: Promise<RpcConnection> | undefined;
   #closedByApplication = false;
 
@@ -261,6 +292,32 @@ export class MinecraftRemote {
   /** 今の接続のhelloの成功result。つなぎ直すと変わる。 */
   get hello(): HelloResult {
     return this.#hello;
+  }
+
+  /** 最後に確かめたbuild context（dimensionとorigin）。 */
+  get build(): BuildContext {
+    return { dimension: this.#build.dimension, origin: [...this.#build.origin] as Position };
+  }
+
+  /** `setBlock` / `setBlocks`の既定の実行mode。 */
+  get buildMode(): BuildMode {
+    return this.#buildMode;
+  }
+
+  /** TRACE modeの成功後に待つ長さ（ms）。 */
+  get traceDelayMs(): number {
+    return this.#traceDelayMs;
+  }
+
+  /**
+   * `world.setBlock` / `world.setBlocks`の実行modeとTRACEの待ち時間を設定する（wire 3.5）。
+   * 不正なmodeまたは範囲外の`traceDelayMs`（0〜2000）では`RangeError`を投げ、今の設定を保つ。
+   */
+  setBuildMode(mode: BuildMode, options?: BuildModeOptions): void {
+    checkBuildMode(mode);
+    if (options?.traceDelayMs !== undefined) checkTraceDelay(options.traceDelayMs);
+    this.#buildMode = mode;
+    if (options?.traceDelayMs !== undefined) this.#traceDelayMs = options.traceDelayMs;
   }
 
   /**
@@ -282,14 +339,99 @@ export class MinecraftRemote {
    * 1ブロックを置く。座標はbuild originからの相対。文字列はstateを指定しないblock IDとして送る。
    * 値の検査はserverが行い、拒否はRemoteError（`unknown_block`、`invalid_property_value`など）になる。
    */
-  async setBlock(x: number, y: number, z: number, block: BlockSpec | string, options?: CallOptions): Promise<void> {
-    const spec = typeof block === 'string' ? { block_id: block, state: {} } : block;
-    await this.#request('world.setBlock', [x, y, z, spec], options);
+  async setBlock(
+    x: number,
+    y: number,
+    z: number,
+    block: BlockSpec | string,
+    options?: SetBlockOptions,
+  ): Promise<void> {
+    await this.#writeBlocks('world.setBlock', [x, y, z, toBlockSpec(block)], options);
+  }
+
+  /**
+   * 直方体の領域へ同じブロックを一括で置く。座標はbuild originからの相対。
+   * TRACEでは呼び出し全体で1回だけ待つ。
+   */
+  async setBlocks(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number,
+    block: BlockSpec | string,
+    options?: SetBlockOptions,
+  ): Promise<void> {
+    await this.#writeBlocks('world.setBlocks', [x1, y1, z1, x2, y2, z2, toBlockSpec(block)], options);
   }
 
   /** 1ブロックを読む。block_idは完全修飾、stateはfull state。 */
   async getBlock(x: number, y: number, z: number, options?: CallOptions): Promise<BlockValue> {
     return (await this.#request('world.getBlock', [x, y, z], options)) as BlockValue;
+  }
+
+  /** 直方体の領域のブロックをx外側・y中間・z内側の昇順で読む（各軸10以下、最大1000件）。 */
+  async getBlocks(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number,
+    options?: CallOptions,
+  ): Promise<BlockValue[]> {
+    const result = await this.#request('world.getBlocks', [x1, y1, z1, x2, y2, z2], options);
+    if (!Array.isArray(result)) throw new McRemoteError('world.getBlocks result is malformed');
+    return result as BlockValue[];
+  }
+
+  /**
+   * 今の接続で先に送ったFAST等の完了を待つ（`connection.flush`）。
+   * 前回のflush以降につなぎ直していた場合は、旧接続のFASTをこのflushが保証しないことを戻り値で示す。
+   */
+  async flush(options?: CallOptions): Promise<FlushResult> {
+    const connection = await this.#ready('connection.flush');
+    const targetEpoch = this.#epoch;
+    const startEpoch = this.#lastFlushedEpoch;
+    await connection.request('connection.flush', [], options);
+    const excludedEpochs: number[] = [];
+    for (let epoch = startEpoch; epoch < targetEpoch; epoch++) excludedEpochs.push(epoch);
+    if (targetEpoch > this.#lastFlushedEpoch) this.#lastFlushedEpoch = targetEpoch;
+    return {
+      reconnectedSincePreviousFlush: targetEpoch > startEpoch,
+      epoch: targetEpoch,
+      excludedEpochs,
+    };
+  }
+
+  /** Minecraftのチャットへ1行送る（`chat.post`、常にid付きrequest）。 */
+  async postToChat(message: string, options?: CallOptions): Promise<void> {
+    await this.#request('chat.post', [message], options);
+  }
+
+  /** 建築するdimensionを切り替え、server正準のbuild contextを返す（`build.setDimension`）。 */
+  async setDimension(dimension: string, options?: CallOptions): Promise<BuildContext> {
+    const result = await this.#request('build.setDimension', [dimension], options);
+    if (!isBuildResult(result)) throw new McRemoteError('build.setDimension result is malformed');
+    this.#build = buildOf(result);
+    return this.build;
+  }
+
+  /** 建築原点を切り替え、server正準のbuild contextを返す（`build.setOrigin`）。 */
+  async setOrigin(x: number, y: number, z: number, options?: CallOptions): Promise<BuildContext> {
+    const result = await this.#request('build.setOrigin', [x, y, z], options);
+    if (!isBuildResult(result)) throw new McRemoteError('build.setOrigin result is malformed');
+    this.#build = buildOf(result);
+    return this.build;
+  }
+
+  /** 稼働中serverのcatalog（block/entity/particle）を取得し、SHA-256と`hello`のhashを検証して返す。 */
+  async getCatalog(options?: CallOptions): Promise<CatalogResult> {
+    const connection = await this.#ready('catalog.get');
+    const expectedHash = helloCatalogHash(this.#hello);
+    const raw = await connection.request('catalog.get', [], options);
+    return parseCatalogResult(raw, expectedHash);
   }
 
   /** このAPIがまだ投影していないmethodを、そのまま呼ぶ。 */
@@ -303,6 +445,26 @@ export class MinecraftRemote {
   async close(): Promise<void> {
     this.#closedByApplication = true;
     await this.#connection.close();
+  }
+
+  async #writeBlocks(
+    method: 'world.setBlock' | 'world.setBlocks',
+    params: unknown[],
+    options: SetBlockOptions | undefined,
+  ): Promise<void> {
+    if (options?.mode !== undefined) checkBuildMode(options.mode);
+    if (options?.traceDelayMs !== undefined) checkTraceDelay(options.traceDelayMs);
+    const mode = options?.mode ?? this.#buildMode;
+    const traceDelayMs = options?.traceDelayMs ?? this.#traceDelayMs;
+    if (mode === 'FAST') {
+      const connection = await this.#ready(method);
+      await connection.notify(method, params);
+      return;
+    }
+    await this.#request(method, params, options);
+    if (mode === 'TRACE' && traceDelayMs > 0) {
+      await (this.#options.clock ?? systemClock).sleep(traceDelayMs);
+    }
   }
 
   async #request(method: string, params: unknown, options: CallOptions | undefined): Promise<unknown> {
@@ -350,6 +512,7 @@ export class MinecraftRemote {
         throw new NotSentError('the client was closed while reconnecting');
       }
       const previous = this.#hello;
+      this.#epoch += 1;
       this.#connection = session.connection;
       this.#hello = session.hello;
       this.#build = buildOf(session.hello);
@@ -358,10 +521,26 @@ export class MinecraftRemote {
         hello: session.hello,
         serverChanged: !isDeepStrictEqual(previous.server, session.hello.server),
         sessionChanged: previous.session !== session.hello.session,
-        catalogHashChanged: previous.catalogHash !== session.hello.catalogHash,
+        catalogHashChanged: helloCatalogHash(previous) !== helloCatalogHash(session.hello),
       });
       return session.connection;
     }
+  }
+}
+
+function toBlockSpec(block: BlockSpec | string): BlockSpec {
+  return typeof block === 'string' ? { block_id: block, state: {} } : block;
+}
+
+function checkBuildMode(mode: BuildMode): void {
+  if (mode !== 'DEBUG' && mode !== 'TRACE' && mode !== 'FAST') {
+    throw new RangeError(`buildMode must be DEBUG, TRACE, or FAST`);
+  }
+}
+
+function checkTraceDelay(traceDelayMs: number): void {
+  if (typeof traceDelayMs !== 'number' || !Number.isFinite(traceDelayMs) || traceDelayMs < 0 || traceDelayMs > MAX_TRACE_DELAY_MS) {
+    throw new RangeError(`traceDelayMs must be between 0 and ${MAX_TRACE_DELAY_MS}`);
   }
 }
 
