@@ -1,9 +1,11 @@
-**日本語** | [English](README_en.md)
+# Minecraft Remote for TypeScript
+
+**🌐 Languages:** **日本語 (SSOT)** | [English](./README_L10N/README.en.md)
 
 > [!NOTE]
-> **言語方針の改訂予定（先行適用）**: 主要ページで英語を対等な入口へ格上げし、英語版（`*_en.md`）への直接リンクを設ける改訂を予定しています。従来の経緯については現行の[言語方針](https://github.com/Naohiro2g/mc-remote-knowledge/blob/main/LANGUAGE_POLICY.md)をご覧ください。
-
-# Minecraft Remote for TypeScript
+> **🌐 言語方針について / Language Policy**
+> 本プロジェクトは設計の一次情報（SSOT）と各リポジトリ直下の正本 `README.md` を日本語で維持する一方、公開ホームページ・アプリ・クライアント・各リポジトリの翻訳版 README（`README_L10N/README.<locale>.md`）は英語を基準に多言語展開を順次進めています。方針の詳細や Issue/PR での多言語参加については [言語方針 / Language Policy](https://github.com/Naohiro2g/mc-remote-knowledge/blob/main/LANGUAGE_POLICY.md) をご覧ください。
+> *Japanese remains the Single Source of Truth (SSOT) for system design and the canonical root `README.md`, while public surfaces, Apps, Clients, and localized READMEs (`README_L10N/README.<locale>.md`) are rolling out multi-language editions anchored on reviewed English. Multi-language contributions are welcome — see our [Language Policy](https://github.com/Naohiro2g/mc-remote-knowledge/blob/main/LANGUAGE_POLICY.md).*
 
 [マイクラリモコン](https://mc-remote.com/)（Minecraft Remote / mc-remote）のための公式・一般用途 TypeScript クライアントライブラリ（`@mc-remote/client`、Scratch Client とは別の成果物）です。TypeScript や Jupyter Notebook から、最新のマインクラフトや箱庭サーバーの世界を対話的にプログラミング・自動建築できます。
 
